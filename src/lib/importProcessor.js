@@ -30,6 +30,17 @@ function colIndex(headerRow, label) {
   return headerRow.findIndex((cell) => typeof cell === "string" && cell.trim().toLowerCase() === label.toLowerCase());
 }
 
+// Число ведущих колонок "Группа 1", "Группа 2", ... — 1С экспортирует то 4, то 5
+// уровней группировки в зависимости от настроек отчёта, поэтому это нельзя
+// зашивать константой — определяем по факту наличия таких колонок в шапке.
+function countGroupColumns(headerRow) {
+  let count = 0;
+  headerRow.forEach((cell, i) => {
+    if (typeof cell === "string" && /^Группа\s*\d+/i.test(cell.trim())) count = i + 1;
+  });
+  return count;
+}
+
 function parseExcelDate(value) {
   if (value instanceof Date) return value.toISOString().slice(0, 10);
   if (typeof value === "string") {
@@ -65,10 +76,11 @@ function parseSalesFile(rows) {
   const revenueIdx = colIndex(header, "Сумма выручки");
   const binIdx = colIndex(header, "ИНН контрагента");
   const directionIdx = 0; // "Группа 1" — верхнеуровневая группа = направление
-  const dateIdx = skuCodeIdx - 4;
-  const documentIdx = skuCodeIdx - 3;
-  const skuNameIdx = skuCodeIdx - 2;
-  const custNameIdx = skuCodeIdx - 1;
+  const groupCols = countGroupColumns(header); // 4 или 5 колонок "Группа N" — зависит от выгрузки
+  const dateIdx = groupCols;
+  const documentIdx = groupCols + 1;
+  const skuNameIdx = groupCols + 2;
+  const custNameIdx = skuCodeIdx + 1; // сразу после кода номенклатуры идёт название контрагента
   const managerIdx = binIdx > -1 ? binIdx + 1 : custCodeIdx + 2;
   const warehouseIdx = managerIdx + 1;
   const qtyIdx = warehouseIdx + 1;
@@ -102,32 +114,64 @@ function parseSalesFile(rows) {
 }
 
 // ------------------------------------------------------------------ STOCK ---
-// Ожидаемый формат: "продажи с разукомплектацией" — Группа1..4, Номенклатура, Склад, Количество
+// 1С отдаёт остатки в двух видах: либо с явными колонками "Номенклатура"/
+// "Склад"/"Количество", либо (чаще) в том же стиле, что и продажи —
+// Группа 1..N, Дата, Номенклатура, Код номенклатуры, Склад, Количество.
 function parseStockFile(rows) {
-  const anchorLabels = ["Номенклатура", "Склад", "Количество"];
-  const headerIdx = findHeaderRow(rows, anchorLabels);
-  if (headerIdx === -1) {
-    throw new Error("Не удалось распознать формат файла остатков — не найдены колонки «Номенклатура», «Склад», «Количество».");
+  const labeledHeaderIdx = findHeaderRow(rows, ["Номенклатура", "Склад", "Количество"]);
+  if (labeledHeaderIdx !== -1) {
+    const header = rows[labeledHeaderIdx];
+    const nameIdx = colIndex(header, "Номенклатура");
+    const warehouseIdx = colIndex(header, "Склад");
+    const qtyIdx = colIndex(header, "Количество");
+    const brandIdx = colIndex(header, "Группа 2") > -1 ? colIndex(header, "Группа 2") : 1;
+    const directionIdx = 0;
+
+    const balances = [];
+    for (let i = labeledHeaderIdx + 1; i < rows.length; i++) {
+      const row = rows[i];
+      if (!row || !row[nameIdx]) continue;
+      balances.push({
+        direction_raw: row[directionIdx],
+        brand: row[brandIdx],
+        sku_name: row[nameIdx],
+        sku_code: slugCode(row[nameIdx]),
+        warehouse: row[warehouseIdx],
+        quantity: Number(row[qtyIdx]) || 0,
+      });
+    }
+    return { balances };
   }
-  const header = rows[headerIdx];
-  const nameIdx = colIndex(header, "Номенклатура");
-  const warehouseIdx = colIndex(header, "Склад");
+
+  // Формат "Код номенклатуры" + "Количество" (тот же стиль, что и в файле продаж)
+  const codeHeaderIdx = findHeaderRow(rows, ["Код номенклатуры", "Количество"]);
+  if (codeHeaderIdx === -1) {
+    throw new Error(
+      "Не удалось распознать формат файла остатков — не найдены колонки «Номенклатура»/«Склад»/«Количество» или «Код номенклатуры»/«Количество»."
+    );
+  }
+  const header = rows[codeHeaderIdx];
+  const skuCodeIdx = colIndex(header, "Код номенклатуры");
   const qtyIdx = colIndex(header, "Количество");
+  const groupCols = countGroupColumns(header);
+  const dateIdx = groupCols;
+  const skuNameIdx = groupCols + 1;
+  const warehouseIdx = skuCodeIdx + 1;
   const brandIdx = colIndex(header, "Группа 2") > -1 ? colIndex(header, "Группа 2") : 1;
   const directionIdx = 0;
 
   const balances = [];
-  for (let i = headerIdx + 1; i < rows.length; i++) {
+  for (let i = codeHeaderIdx + 1; i < rows.length; i++) {
     const row = rows[i];
-    if (!row || !row[nameIdx]) continue;
-    const qty = Number(row[qtyIdx]) || 0;
+    if (!row || (!row[skuCodeIdx] && !row[skuNameIdx])) continue;
     balances.push({
       direction_raw: row[directionIdx],
       brand: row[brandIdx],
-      sku_name: row[nameIdx],
-      sku_code: slugCode(row[nameIdx]),
+      sku_name: row[skuNameIdx],
+      sku_code: row[skuCodeIdx] ? String(row[skuCodeIdx]) : slugCode(row[skuNameIdx]),
       warehouse: row[warehouseIdx],
-      quantity: qty,
+      quantity: Number(row[qtyIdx]) || 0,
+      _date: row[dateIdx],
     });
   }
   return { balances };
