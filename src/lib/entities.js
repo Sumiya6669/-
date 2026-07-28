@@ -14,7 +14,23 @@ const TABLE_MAP = {
   ReportTemplate: "report_templates",
 };
 
-const DEFAULT_LIMIT = 2000;
+const DEFAULT_LIMIT = 20000;
+const PAGE_SIZE = 1000; // PostgREST по умолчанию отдаёт максимум ~1000 строк за запрос,
+// поэтому большие выборки собираем постранично через .range(), а не одним .limit().
+
+async function fetchPaged(buildQuery, limit) {
+  const rows = [];
+  let from = 0;
+  while (rows.length < limit) {
+    const to = Math.min(from + PAGE_SIZE, limit) - 1;
+    const { data, error } = await buildQuery().range(from, to);
+    if (error) throw error;
+    rows.push(...(data || []));
+    if (!data || data.length < to - from + 1) break; // страница неполная — данных больше нет
+    from += PAGE_SIZE;
+  }
+  return rows;
+}
 
 function parseSort(sort) {
   if (!sort) return null;
@@ -36,30 +52,28 @@ function makeEntity(tableName) {
   return {
     // entity.list(sort, limit)
     async list(sort, limit = DEFAULT_LIMIT) {
-      let query = supabase.from(tableName).select("*").limit(limit);
       const s = parseSort(sort);
-      if (s) query = query.order(s.column, { ascending: s.ascending });
-      const { data, error } = await query;
-      throwIfError(error, `${tableName}.list`);
-      return data;
+      const rows = await fetchPaged(() => {
+        let query = supabase.from(tableName).select("*");
+        if (s) query = query.order(s.column, { ascending: s.ascending });
+        return query;
+      }, limit);
+      return rows;
     },
 
     // entity.filter({field: value, ...}, sort, limit)
     async filter(filters = {}, sort, limit = DEFAULT_LIMIT) {
-      let query = supabase.from(tableName).select("*").limit(limit);
-      for (const [key, value] of Object.entries(filters || {})) {
-        if (value === undefined) continue;
-        if (Array.isArray(value)) {
-          query = query.in(key, value);
-        } else {
-          query = query.eq(key, value);
-        }
-      }
       const s = parseSort(sort);
-      if (s) query = query.order(s.column, { ascending: s.ascending });
-      const { data, error } = await query;
-      throwIfError(error, `${tableName}.filter`);
-      return data;
+      const rows = await fetchPaged(() => {
+        let query = supabase.from(tableName).select("*");
+        for (const [key, value] of Object.entries(filters || {})) {
+          if (value === undefined) continue;
+          query = Array.isArray(value) ? query.in(key, value) : query.eq(key, value);
+        }
+        if (s) query = query.order(s.column, { ascending: s.ascending });
+        return query;
+      }, limit);
+      return rows;
     },
 
     async get(id) {
@@ -99,6 +113,21 @@ function makeEntity(tableName) {
       const { data, error } = await supabase.from(tableName).upsert(payload, { onConflict }).select();
       throwIfError(error, `${tableName}.upsert`);
       return data;
+    },
+
+    // массовый upsert одним/несколькими запросами (кусками по 500) — используется при импорте,
+    // чтобы не делать по одному round-trip на каждую новую позицию справочника
+    async bulkUpsert(rows, onConflict = "code") {
+      if (!rows?.length) return [];
+      const CHUNK = 500;
+      const out = [];
+      for (let i = 0; i < rows.length; i += CHUNK) {
+        const chunk = rows.slice(i, i + CHUNK);
+        const { data, error } = await supabase.from(tableName).upsert(chunk, { onConflict }).select();
+        throwIfError(error, `${tableName}.bulkUpsert`);
+        out.push(...(data || []));
+      }
+      return out;
     },
 
     async delete(id) {
