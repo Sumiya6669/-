@@ -18,6 +18,7 @@ export default function Import() {
   const [period, setPeriod] = useState("");
   const [reportType, setReportType] = useState("sales");
   const [processing, setProcessing] = useState(false);
+  const [progressText, setProgressText] = useState("");
   const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
   const [uploads, setUploads] = useState(null);
@@ -41,8 +42,15 @@ export default function Import() {
     setProcessing(true);
     setError(null);
     setResult(null);
+    setProgressText("Начинаем…");
     try {
-      const response = await processImport({ file, period, reportType, userId: user?.id });
+      const response = await processImport({
+        file,
+        period,
+        reportType,
+        userId: user?.id,
+        onProgress: setProgressText,
+      });
       setResult(response);
       setFile(null);
       setPeriod("");
@@ -52,6 +60,7 @@ export default function Import() {
       setError(err.message || "Ошибка обработки");
     } finally {
       setProcessing(false);
+      setProgressText("");
     }
   };
 
@@ -140,6 +149,11 @@ export default function Import() {
               </>
             )}
           </button>
+          {processing && progressText && (
+            <p className="mt-2 text-xs text-muted-foreground text-center">
+              {progressText} Не закрывайте вкладку.
+            </p>
+          )}
 
           {error && (
             <div className="mt-4 flex items-start gap-2 p-3 rounded-xl bg-red-50 border border-red-200 text-sm text-red-700">
