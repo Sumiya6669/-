@@ -1,6 +1,6 @@
 import { base44 } from "@/api/base44Client";
 
-const FETCH_LIMIT = 2000;
+const FETCH_LIMIT = 50000;
 
 export function getUserDirection(user) {
   return user?.data?.direction_code || user?.direction_code || null;
