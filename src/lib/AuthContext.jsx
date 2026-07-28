@@ -1,4 +1,4 @@
-import React, { createContext, useState, useContext, useEffect } from "react";
+import React, { createContext, useState, useContext, useEffect, useCallback, useMemo } from "react";
 import { supabase } from "@/lib/supabaseClient";
 import { base44 } from "@/api/base44Client";
 
@@ -8,10 +8,10 @@ export const AuthProvider = ({ children }) => {
   const [user, setUser] = useState(null);
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [isLoadingAuth, setIsLoadingAuth] = useState(true);
-  const [authError, setAuthError] = useState(null);
+  const [authError] = useState(null);
   const [authChecked, setAuthChecked] = useState(false);
 
-  const loadUser = async () => {
+  const loadUser = useCallback(async () => {
     try {
       const currentUser = await base44.auth.me();
       setUser(currentUser);
@@ -23,48 +23,54 @@ export const AuthProvider = ({ children }) => {
       setIsLoadingAuth(false);
       setAuthChecked(true);
     }
-  };
+  }, []);
 
   useEffect(() => {
     loadUser();
-    // Supabase сам хранит и обновляет сессию; переподгружаем пользователя при её смене
+    // Supabase сам хранит и обновляет сессию; переподгружаем пользователя при её смене.
+    // ВАЖНО: слушатель ставится один раз (пустой массив зависимостей) — иначе при
+    // каждом ре-рендере создаётся новая подписка и начинается цикл лишних запросов.
     const { data: sub } = supabase.auth.onAuthStateChange((event) => {
-      if (event === "SIGNED_IN" || event === "TOKEN_REFRESHED" || event === "USER_UPDATED") {
+      if (event === "SIGNED_IN" || event === "USER_UPDATED") {
         loadUser();
       } else if (event === "SIGNED_OUT") {
         setUser(null);
         setIsAuthenticated(false);
+        setAuthChecked(true);
+        setIsLoadingAuth(false);
       }
+      // TOKEN_REFRESHED специально не обрабатываем — данные профиля от этого не
+      // меняются, а перезапрос через base44.auth.me() на каждое обновление токена
+      // как раз и был причиной цикла запросов и 429 от Supabase.
     });
     return () => sub.subscription.unsubscribe();
-  }, []);
+  }, [loadUser]);
 
-  const logout = (shouldRedirect = true) => {
+  const logout = useCallback((shouldRedirect = true) => {
     setUser(null);
     setIsAuthenticated(false);
     base44.auth.logout(shouldRedirect ? window.location.href : undefined);
-  };
+  }, []);
 
-  const navigateToLogin = () => base44.auth.redirectToLogin();
+  const navigateToLogin = useCallback(() => base44.auth.redirectToLogin(), []);
 
-  return (
-    <AuthContext.Provider
-      value={{
-        user,
-        isAuthenticated,
-        isLoadingAuth,
-        isLoadingPublicSettings: false,
-        authError,
-        authChecked,
-        logout,
-        navigateToLogin,
-        checkUserAuth: loadUser,
-        checkAppState: loadUser,
-      }}
-    >
-      {children}
-    </AuthContext.Provider>
+  const value = useMemo(
+    () => ({
+      user,
+      isAuthenticated,
+      isLoadingAuth,
+      isLoadingPublicSettings: false,
+      authError,
+      authChecked,
+      logout,
+      navigateToLogin,
+      checkUserAuth: loadUser,
+      checkAppState: loadUser,
+    }),
+    [user, isAuthenticated, isLoadingAuth, authError, authChecked, logout, navigateToLogin, loadUser]
   );
+
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 };
 
 export const useAuth = () => {
