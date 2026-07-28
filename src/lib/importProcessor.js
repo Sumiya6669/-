@@ -1,0 +1,388 @@
+// Клиентский разбор выгрузок 1С (.xlsx/.csv), замена серверной функции Base44
+// `processImport`. Логика соответствует техническому описанию:
+//  - формат каждого файла определяется по заголовкам;
+//  - справочники обновляются по правилу upsert, новые позиции — с флагом is_new;
+//  - выгрузка периода целиком заменяет предыдущие данные этого периода (идемпотентно);
+//  - контроль качества: сверка итоговой выручки, список новых SKU/клиентов/менеджеров.
+import * as XLSX from "xlsx";
+import { entities } from "@/lib/entities";
+
+function toRows(file) {
+  return file.arrayBuffer().then((buf) => {
+    const wb = XLSX.read(buf, { type: "array", cellDates: true });
+    const sheet = wb.Sheets[wb.SheetNames[0]];
+    return XLSX.utils.sheet_to_json(sheet, { header: 1, raw: true, defval: null });
+  });
+}
+
+function findHeaderRow(rows, requiredLabels) {
+  for (let i = 0; i < Math.min(rows.length, 30); i++) {
+    const row = rows[i] || [];
+    const labelsFound = requiredLabels.filter((label) =>
+      row.some((cell) => typeof cell === "string" && cell.trim().toLowerCase() === label.toLowerCase())
+    );
+    if (labelsFound.length === requiredLabels.length) return i;
+  }
+  return -1;
+}
+
+function colIndex(headerRow, label) {
+  return headerRow.findIndex((cell) => typeof cell === "string" && cell.trim().toLowerCase() === label.toLowerCase());
+}
+
+function parseExcelDate(value) {
+  if (value instanceof Date) return value.toISOString().slice(0, 10);
+  if (typeof value === "string") {
+    const m = value.trim().match(/^(\d{2})\.(\d{2})\.(\d{4})/);
+    if (m) return `${m[3]}-${m[2]}-${m[1]}`;
+  }
+  return null;
+}
+
+function slugCode(name) {
+  return String(name || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-zа-я0-9]+/gi, "_")
+    .slice(0, 64);
+}
+
+// ------------------------------------------------------------------ SALES ---
+// Ожидаемый формат: "продажи с менеджерами, контрагентами" — детальная строка
+// документа с колонками: Группа 1..4, Дата, Документ, Номенклатура,
+// Код номенклатуры, Партнёр, Код контрагента, ИНН, Менеджер, Склад, Кол-во, Сумма выручки
+function parseSalesFile(rows) {
+  const anchorLabels = ["Код номенклатуры", "Код контрагента", "Сумма выручки"];
+  const headerIdx = findHeaderRow(rows, anchorLabels);
+  if (headerIdx === -1) {
+    throw new Error(
+      "Не удалось распознать формат файла продаж — не найдены колонки «Код номенклатуры», «Код контрагента», «Сумма выручки»."
+    );
+  }
+  const header = rows[headerIdx];
+  const skuCodeIdx = colIndex(header, "Код номенклатуры");
+  const custCodeIdx = colIndex(header, "Код контрагента");
+  const revenueIdx = colIndex(header, "Сумма выручки");
+  const binIdx = colIndex(header, "ИНН контрагента");
+  const directionIdx = 0; // "Группа 1" — верхнеуровневая группа = направление
+  const dateIdx = skuCodeIdx - 4;
+  const documentIdx = skuCodeIdx - 3;
+  const skuNameIdx = skuCodeIdx - 2;
+  const custNameIdx = skuCodeIdx - 1;
+  const managerIdx = binIdx > -1 ? binIdx + 1 : custCodeIdx + 2;
+  const warehouseIdx = managerIdx + 1;
+  const qtyIdx = warehouseIdx + 1;
+
+  const facts = [];
+  const warnings = [];
+  let sourceRevenueTotal = 0;
+
+  for (let i = headerIdx + 1; i < rows.length; i++) {
+    const row = rows[i];
+    if (!row || row.every((c) => c === null || c === "")) continue;
+    const revenue = Number(row[revenueIdx]) || 0;
+    if (!row[skuCodeIdx] && !row[custCodeIdx] && !revenue) continue; // строка-подытог/пустая
+    sourceRevenueTotal += revenue;
+    facts.push({
+      direction_raw: row[directionIdx],
+      shipment_date: parseExcelDate(row[dateIdx]),
+      document_id: row[documentIdx] ? String(row[documentIdx]).slice(0, 255) : null,
+      sku_code: row[skuCodeIdx] ? String(row[skuCodeIdx]) : slugCode(row[skuNameIdx]),
+      sku_name: row[skuNameIdx],
+      customer_code: row[custCodeIdx] ? String(row[custCodeIdx]) : slugCode(row[custNameIdx]),
+      customer_name: row[custNameIdx],
+      bin: binIdx > -1 ? row[binIdx] : null,
+      manager_name: row[managerIdx],
+      warehouse: row[warehouseIdx],
+      quantity: Number(row[qtyIdx]) || 0,
+      revenue,
+    });
+  }
+  return { facts, sourceRevenueTotal, warnings };
+}
+
+// ------------------------------------------------------------------ STOCK ---
+// Ожидаемый формат: "продажи с разукомплектацией" — Группа1..4, Номенклатура, Склад, Количество
+function parseStockFile(rows) {
+  const anchorLabels = ["Номенклатура", "Склад", "Количество"];
+  const headerIdx = findHeaderRow(rows, anchorLabels);
+  if (headerIdx === -1) {
+    throw new Error("Не удалось распознать формат файла остатков — не найдены колонки «Номенклатура», «Склад», «Количество».");
+  }
+  const header = rows[headerIdx];
+  const nameIdx = colIndex(header, "Номенклатура");
+  const warehouseIdx = colIndex(header, "Склад");
+  const qtyIdx = colIndex(header, "Количество");
+  const brandIdx = colIndex(header, "Группа 2") > -1 ? colIndex(header, "Группа 2") : 1;
+  const directionIdx = 0;
+
+  const balances = [];
+  for (let i = headerIdx + 1; i < rows.length; i++) {
+    const row = rows[i];
+    if (!row || !row[nameIdx]) continue;
+    const qty = Number(row[qtyIdx]) || 0;
+    balances.push({
+      direction_raw: row[directionIdx],
+      brand: row[brandIdx],
+      sku_name: row[nameIdx],
+      sku_code: slugCode(row[nameIdx]),
+      warehouse: row[warehouseIdx],
+      quantity: qty,
+    });
+  }
+  return { balances };
+}
+
+// ----------------------------------------------------------------- PROFIT ---
+// Ожидаемый формат: сводная книга "Валовая прибыль" (иерархия Клиент/Номенклатура
+// в одной колонке с отступами через запятые, меры — Выручка/Себестоимость/
+// Валовая прибыль в фиксированных последних 4 колонках). Берём только листовые строки.
+function parseProfitFile(rows) {
+  const headerIdx = rows.findIndex(
+    (r) => Array.isArray(r) && r.some((c) => c === "Выручка") && r.some((c) => c === "Валовая прибыль")
+  );
+  if (headerIdx === -1) {
+    throw new Error("Не удалось распознать формат файла валовой прибыли — не найдены колонки «Выручка» / «Валовая прибыль».");
+  }
+  const header = rows[headerIdx];
+  const revenueIdx = colIndex(header, "Выручка");
+  const costIdx = colIndex(header, "Себестоимость товаров");
+  const profitIdx = colIndex(header, "Валовая прибыль");
+
+  const facts = [];
+  let maxDepth = 0;
+  const depthOf = (label) => (String(label || "").match(/,/g) || []).length;
+
+  // первый проход — определяем максимальную глубину вложенности (листовой уровень)
+  for (let i = headerIdx + 2; i < rows.length; i++) {
+    const label = rows[i]?.[0];
+    if (typeof label === "string" && label.trim()) maxDepth = Math.max(maxDepth, depthOf(label));
+  }
+
+  for (let i = headerIdx + 2; i < rows.length; i++) {
+    const row = rows[i];
+    const label = row?.[0];
+    if (typeof label !== "string" || !label.trim()) continue;
+    if (label.trim().startsWith("!")) continue; // строка общего итога
+    if (depthOf(label) < maxDepth) continue; // это подытог, а не листовая строка
+    const revenue = Number(row[revenueIdx]) || 0;
+    const cost = Number(row[costIdx]) || 0;
+    const profit = Number(row[profitIdx]) || 0;
+    if (!revenue && !cost && !profit) continue;
+    facts.push({
+      sku_name: label.replace(/,+\s*$/, "").split(",").pop().trim(),
+      sku_code: slugCode(label),
+      revenue,
+      cost,
+      profit,
+      quantity: 0,
+    });
+  }
+  return { facts };
+}
+
+// -------------------------------------------------------------- REFERENCE ---
+// Сопоставляет "сырые" названия направлений/клиентов/SKU/менеджеров со
+// справочниками; создаёт отсутствующие записи с флагом is_new = true (upsert).
+async function ensureReferenceData({ directionsRaw = [], skus = [], customers = [], managers = [] }) {
+  const [existingDirections, existingSkus, existingCustomers, existingManagers] = await Promise.all([
+    entities.Direction.list(),
+    entities.SKU.list(),
+    entities.Customer.list(),
+    entities.Manager.list(),
+  ]);
+
+  const dirByRaw = new Map(existingDirections.map((d) => [d.name.toLowerCase(), d.code]));
+  let newDirections = 0;
+  for (const raw of directionsRaw) {
+    if (!raw) continue;
+    const key = String(raw).toLowerCase();
+    if (!dirByRaw.has(key)) {
+      const code = slugCode(raw);
+      await entities.Direction.upsert({ code, name: String(raw).trim(), description: null }, "code");
+      dirByRaw.set(key, code);
+      newDirections++;
+    }
+  }
+
+  const skuByCode = new Set(existingSkus.map((s) => s.code));
+  let newSkus = 0;
+  for (const s of skus) {
+    if (!s.sku_code || skuByCode.has(s.sku_code)) continue;
+    await entities.SKU.upsert(
+      { code: s.sku_code, name: s.sku_name || s.sku_code, direction_code: s.direction_code || null, is_new: true },
+      "code"
+    );
+    skuByCode.add(s.sku_code);
+    newSkus++;
+  }
+
+  const custByCode = new Set(existingCustomers.map((c) => c.code));
+  let newCustomers = 0;
+  for (const c of customers) {
+    if (!c.customer_code || custByCode.has(c.customer_code)) continue;
+    await entities.Customer.upsert(
+      { code: c.customer_code, name: c.customer_name || c.customer_code, bin: c.bin || null, direction_code: c.direction_code || null, is_new: true },
+      "code"
+    );
+    custByCode.add(c.customer_code);
+    newCustomers++;
+  }
+
+  const mgrByCode = new Set(existingManagers.map((m) => m.code));
+  let newManagers = 0;
+  for (const name of managers) {
+    if (!name) continue;
+    const code = slugCode(name);
+    if (mgrByCode.has(code)) continue;
+    await entities.Manager.upsert({ code, name: String(name).trim(), is_new: true }, "code");
+    mgrByCode.add(code);
+    newManagers++;
+  }
+
+  return { dirByRaw, newDirections, newSkus, newCustomers, newManagers };
+}
+
+// ------------------------------------------------------------------- MAIN ---
+export async function processImport({ file, period, reportType, userId }) {
+  const rows = await toRows(file);
+  const logs = [];
+  const log = (level, message) => logs.push({ level, message });
+
+  const uploadPeriod = await entities.UploadPeriod.create({
+    period,
+    report_type: reportType,
+    file_name: file.name,
+    status: "processing",
+    created_by: userId,
+  });
+
+  try {
+    let summary;
+
+    if (reportType === "sales") {
+      const { facts, sourceRevenueTotal } = parseSalesFile(rows);
+      const { dirByRaw, newSkus, newCustomers, newManagers } = await ensureReferenceData({
+        directionsRaw: facts.map((f) => f.direction_raw),
+        skus: facts.map((f) => ({ sku_code: f.sku_code, sku_name: f.sku_name })),
+        customers: facts.map((f) => ({ customer_code: f.customer_code, customer_name: f.customer_name, bin: f.bin })),
+        managers: facts.map((f) => f.manager_name),
+      });
+
+      // идемпотентная замена: последняя выгрузка периода полностью заменяет предыдущие данные
+      await entities.SalesFact.deleteByPeriod(period);
+
+      const payload = facts.map((f) => ({
+        period,
+        shipment_date: f.shipment_date,
+        document_id: f.document_id,
+        direction_code: dirByRaw.get(String(f.direction_raw || "").toLowerCase()) || null,
+        sku_code: f.sku_code,
+        customer_code: f.customer_code,
+        manager_code: f.manager_name ? slugCode(f.manager_name) : null,
+        warehouse: f.warehouse,
+        quantity: f.quantity,
+        liters: 0,
+        revenue: f.revenue,
+        upload_period_id: uploadPeriod.id,
+      }));
+      await entities.SalesFact.bulkCreate(payload);
+
+      const insertedTotal = payload.reduce((s, r) => s + (r.revenue || 0), 0);
+      const diff = Math.round((insertedTotal - sourceRevenueTotal) * 100) / 100;
+      log("info", `Загружено строк: ${payload.length}`);
+      log(diff === 0 ? "info" : "warning", `Сверка выручки: расхождение с исходником = ${diff}`);
+
+      await entities.UploadPeriod.update(uploadPeriod.id, {
+        status: "success",
+        rows_processed: payload.length,
+        revenue_total: insertedTotal,
+        revenue_check_diff: diff,
+        new_skus: newSkus,
+        new_customers: newCustomers,
+        new_managers: newManagers,
+      });
+
+      summary = {
+        report_type: "sales",
+        records: payload.length,
+        revenue_fact: insertedTotal,
+        revenue_source: sourceRevenueTotal,
+        revenue_diff: diff,
+        new_skus: newSkus,
+        new_customers: newCustomers,
+        new_managers: newManagers,
+      };
+    } else if (reportType === "stock") {
+      const { balances } = parseStockFile(rows);
+      const { dirByRaw, newSkus } = await ensureReferenceData({
+        directionsRaw: balances.map((b) => b.direction_raw),
+        skus: balances.map((b) => ({ sku_code: b.sku_code, sku_name: b.sku_name })),
+      });
+
+      await entities.StockBalance.deleteByPeriod(period);
+      const payload = balances.map((b) => ({
+        period,
+        warehouse: b.warehouse,
+        brand: b.brand,
+        direction_code: dirByRaw.get(String(b.direction_raw || "").toLowerCase()) || null,
+        sku_code: b.sku_code,
+        sku_name: b.sku_name,
+        quantity: b.quantity,
+        upload_period_id: uploadPeriod.id,
+      }));
+      await entities.StockBalance.bulkCreate(payload);
+      log("info", `Загружено строк остатков: ${payload.length}`);
+
+      await entities.UploadPeriod.update(uploadPeriod.id, {
+        status: "success",
+        rows_processed: payload.length,
+        new_skus: newSkus,
+      });
+
+      summary = {
+        report_type: "stock",
+        records: payload.length,
+        total_quantity: payload.reduce((s, r) => s + (r.quantity || 0), 0),
+        warehouses: new Set(payload.map((r) => r.warehouse)).size,
+        directions: new Set(payload.map((r) => r.brand)).size,
+      };
+    } else if (reportType === "profit") {
+      const { facts } = parseProfitFile(rows);
+      await entities.ProfitFact.deleteByPeriod(period);
+      const payload = facts.map((f) => ({
+        period,
+        sku_code: f.sku_code,
+        revenue: f.revenue,
+        cost: f.cost,
+        profit: f.profit,
+        quantity: f.quantity,
+        upload_period_id: uploadPeriod.id,
+      }));
+      await entities.ProfitFact.bulkCreate(payload);
+      log("info", `Загружено строк прибыли: ${payload.length}`);
+
+      await entities.UploadPeriod.update(uploadPeriod.id, { status: "success", rows_processed: payload.length });
+
+      summary = {
+        report_type: "profit",
+        records: payload.length,
+        total_revenue: payload.reduce((s, r) => s + (r.revenue || 0), 0),
+        total_cost: payload.reduce((s, r) => s + (r.cost || 0), 0),
+        total_profit: payload.reduce((s, r) => s + (r.profit || 0), 0),
+      };
+    } else {
+      throw new Error(`Неизвестный тип отчёта: ${reportType}`);
+    }
+
+    for (const l of logs) {
+      await entities.BuildLog.create({ upload_period_id: uploadPeriod.id, level: l.level, message: l.message });
+    }
+
+    return summary;
+  } catch (err) {
+    await entities.UploadPeriod.update(uploadPeriod.id, { status: "error", error_message: err.message });
+    await entities.BuildLog.create({ upload_period_id: uploadPeriod.id, level: "error", message: err.message });
+    throw err;
+  }
+}
