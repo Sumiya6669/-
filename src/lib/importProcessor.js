@@ -183,8 +183,12 @@ function parseProfitFile(rows) {
 
 // -------------------------------------------------------------- REFERENCE ---
 // Сопоставляет "сырые" названия направлений/клиентов/SKU/менеджеров со
-// справочниками; создаёт отсутствующие записи с флагом is_new = true (upsert).
-async function ensureReferenceData({ directionsRaw = [], skus = [], customers = [], managers = [] }) {
+// справочниками; создаёт отсутствующие записи с флагом is_new = true.
+// Важно: все новые записи одного типа отправляются ОДНИМ batch-upsert'ом
+// (entities.X.bulkUpsert), а не по одной — на файле в 10 000+ строк разница
+// между 1 запросом и тысячами последовательных запросов критична.
+async function ensureReferenceData({ directionsRaw = [], skus = [], customers = [], managers = [] }, onProgress) {
+  onProgress?.("Сверяем справочники…");
   const [existingDirections, existingSkus, existingCustomers, existingManagers] = await Promise.all([
     entities.Direction.list(),
     entities.SKU.list(),
@@ -193,58 +197,82 @@ async function ensureReferenceData({ directionsRaw = [], skus = [], customers = 
   ]);
 
   const dirByRaw = new Map(existingDirections.map((d) => [d.name.toLowerCase(), d.code]));
-  let newDirections = 0;
+  const newDirectionsMap = new Map(); // key -> payload
   for (const raw of directionsRaw) {
     if (!raw) continue;
     const key = String(raw).toLowerCase();
-    if (!dirByRaw.has(key)) {
-      const code = slugCode(raw);
-      await entities.Direction.upsert({ code, name: String(raw).trim(), description: null }, "code");
-      dirByRaw.set(key, code);
-      newDirections++;
-    }
+    if (dirByRaw.has(key) || newDirectionsMap.has(key)) continue;
+    const code = slugCode(raw);
+    newDirectionsMap.set(key, { code, name: String(raw).trim(), description: null });
+    dirByRaw.set(key, code); // резолвим сразу, чтобы факты могли ссылаться на код ещё до записи в БД
+  }
+  if (newDirectionsMap.size) {
+    await entities.Direction.bulkUpsert([...newDirectionsMap.values()], "code");
   }
 
-  const skuByCode = new Set(existingSkus.map((s) => s.code));
-  let newSkus = 0;
+  const skuByCode = new Map(existingSkus.map((s) => [s.code, s]));
+  const newSkusMap = new Map();
   for (const s of skus) {
-    if (!s.sku_code || skuByCode.has(s.sku_code)) continue;
-    await entities.SKU.upsert(
-      { code: s.sku_code, name: s.sku_name || s.sku_code, direction_code: s.direction_code || null, is_new: true },
-      "code"
-    );
-    skuByCode.add(s.sku_code);
-    newSkus++;
+    if (!s.sku_code || skuByCode.has(s.sku_code) || newSkusMap.has(s.sku_code)) continue;
+    newSkusMap.set(s.sku_code, {
+      code: s.sku_code,
+      name: s.sku_name || s.sku_code,
+      direction_code: s.direction_code || null,
+      is_new: true,
+    });
+  }
+  if (newSkusMap.size) {
+    onProgress?.(`Добавляем новые SKU (${newSkusMap.size})…`);
+    await entities.SKU.bulkUpsert([...newSkusMap.values()], "code");
   }
 
-  const custByCode = new Set(existingCustomers.map((c) => c.code));
-  let newCustomers = 0;
+  const custByCode = new Map(existingCustomers.map((c) => [c.code, c]));
+  const newCustomersMap = new Map();
   for (const c of customers) {
-    if (!c.customer_code || custByCode.has(c.customer_code)) continue;
-    await entities.Customer.upsert(
-      { code: c.customer_code, name: c.customer_name || c.customer_code, bin: c.bin || null, direction_code: c.direction_code || null, is_new: true },
-      "code"
-    );
-    custByCode.add(c.customer_code);
-    newCustomers++;
+    if (!c.customer_code || custByCode.has(c.customer_code) || newCustomersMap.has(c.customer_code)) continue;
+    newCustomersMap.set(c.customer_code, {
+      code: c.customer_code,
+      name: c.customer_name || c.customer_code,
+      bin: c.bin || null,
+      direction_code: c.direction_code || null,
+      is_new: true,
+    });
+  }
+  if (newCustomersMap.size) {
+    onProgress?.(`Добавляем новых клиентов (${newCustomersMap.size})…`);
+    await entities.Customer.bulkUpsert([...newCustomersMap.values()], "code");
   }
 
-  const mgrByCode = new Set(existingManagers.map((m) => m.code));
-  let newManagers = 0;
+  const mgrByCode = new Map(existingManagers.map((m) => [m.code, m]));
+  const newManagersMap = new Map();
   for (const name of managers) {
     if (!name) continue;
     const code = slugCode(name);
-    if (mgrByCode.has(code)) continue;
-    await entities.Manager.upsert({ code, name: String(name).trim(), is_new: true }, "code");
-    mgrByCode.add(code);
-    newManagers++;
+    if (mgrByCode.has(code) || newManagersMap.has(code)) continue;
+    newManagersMap.set(code, { code, name: String(name).trim(), is_new: true });
+  }
+  if (newManagersMap.size) {
+    await entities.Manager.bulkUpsert([...newManagersMap.values()], "code");
   }
 
-  return { dirByRaw, newDirections, newSkus, newCustomers, newManagers };
+  return {
+    dirByRaw,
+    newDirections: newDirectionsMap.size,
+    newSkus: newSkusMap.size,
+    newCustomers: newCustomersMap.size,
+    newManagers: newManagersMap.size,
+  };
 }
 
 // ------------------------------------------------------------------- MAIN ---
-export async function processImport({ file, period, reportType, userId }) {
+export async function processImport({ file, period, reportType, userId, onProgress }) {
+  const notify = onProgress || (() => {});
+  const MAX_FILE_SIZE = 30 * 1024 * 1024; // 30 МБ — с большим запасом хватает на десятки тысяч строк
+  if (file.size > MAX_FILE_SIZE) {
+    throw new Error(`Файл слишком большой (${(file.size / 1024 / 1024).toFixed(1)} МБ). Максимум 30 МБ за раз.`);
+  }
+
+  notify("Читаем файл…");
   const rows = await toRows(file);
   const logs = [];
   const log = (level, message) => logs.push({ level, message });
@@ -261,14 +289,19 @@ export async function processImport({ file, period, reportType, userId }) {
     let summary;
 
     if (reportType === "sales") {
+      notify("Разбираем строки продаж…");
       const { facts, sourceRevenueTotal } = parseSalesFile(rows);
-      const { dirByRaw, newSkus, newCustomers, newManagers } = await ensureReferenceData({
-        directionsRaw: facts.map((f) => f.direction_raw),
-        skus: facts.map((f) => ({ sku_code: f.sku_code, sku_name: f.sku_name })),
-        customers: facts.map((f) => ({ customer_code: f.customer_code, customer_name: f.customer_name, bin: f.bin })),
-        managers: facts.map((f) => f.manager_name),
-      });
+      const { dirByRaw, newSkus, newCustomers, newManagers } = await ensureReferenceData(
+        {
+          directionsRaw: facts.map((f) => f.direction_raw),
+          skus: facts.map((f) => ({ sku_code: f.sku_code, sku_name: f.sku_name })),
+          customers: facts.map((f) => ({ customer_code: f.customer_code, customer_name: f.customer_name, bin: f.bin })),
+          managers: facts.map((f) => f.manager_name),
+        },
+        notify
+      );
 
+      notify("Удаляем предыдущую загрузку за этот период…");
       // идемпотентная замена: последняя выгрузка периода полностью заменяет предыдущие данные
       await entities.SalesFact.deleteByPeriod(period);
 
@@ -286,6 +319,7 @@ export async function processImport({ file, period, reportType, userId }) {
         revenue: f.revenue,
         upload_period_id: uploadPeriod.id,
       }));
+      notify(`Записываем ${payload.length} строк продаж…`);
       await entities.SalesFact.bulkCreate(payload);
 
       const insertedTotal = payload.reduce((s, r) => s + (r.revenue || 0), 0);
@@ -314,12 +348,17 @@ export async function processImport({ file, period, reportType, userId }) {
         new_managers: newManagers,
       };
     } else if (reportType === "stock") {
+      notify("Разбираем строки остатков…");
       const { balances } = parseStockFile(rows);
-      const { dirByRaw, newSkus } = await ensureReferenceData({
-        directionsRaw: balances.map((b) => b.direction_raw),
-        skus: balances.map((b) => ({ sku_code: b.sku_code, sku_name: b.sku_name })),
-      });
+      const { dirByRaw, newSkus } = await ensureReferenceData(
+        {
+          directionsRaw: balances.map((b) => b.direction_raw),
+          skus: balances.map((b) => ({ sku_code: b.sku_code, sku_name: b.sku_name })),
+        },
+        notify
+      );
 
+      notify("Удаляем предыдущую загрузку за этот период…");
       await entities.StockBalance.deleteByPeriod(period);
       const payload = balances.map((b) => ({
         period,
@@ -331,6 +370,7 @@ export async function processImport({ file, period, reportType, userId }) {
         quantity: b.quantity,
         upload_period_id: uploadPeriod.id,
       }));
+      notify(`Записываем ${payload.length} строк остатков…`);
       await entities.StockBalance.bulkCreate(payload);
       log("info", `Загружено строк остатков: ${payload.length}`);
 
@@ -348,7 +388,9 @@ export async function processImport({ file, period, reportType, userId }) {
         directions: new Set(payload.map((r) => r.brand)).size,
       };
     } else if (reportType === "profit") {
+      notify("Разбираем строки прибыли…");
       const { facts } = parseProfitFile(rows);
+      notify("Удаляем предыдущую загрузку за этот период…");
       await entities.ProfitFact.deleteByPeriod(period);
       const payload = facts.map((f) => ({
         period,
@@ -359,6 +401,7 @@ export async function processImport({ file, period, reportType, userId }) {
         quantity: f.quantity,
         upload_period_id: uploadPeriod.id,
       }));
+      notify(`Записываем ${payload.length} строк прибыли…`);
       await entities.ProfitFact.bulkCreate(payload);
       log("info", `Загружено строк прибыли: ${payload.length}`);
 
